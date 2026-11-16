@@ -1,6 +1,6 @@
 package seabird_irc
 
-// IRC formatting control codes.
+// IRC formatting control codes. See https://modern.ircdocs.horse/formatting
 const (
 	codeBold      = "\x02"
 	codeItalic    = "\x1D"
@@ -8,7 +8,7 @@ const (
 	codeStrike    = "\x1E"
 	codeMono      = "\x11"
 	codeReset     = "\x0F"
-	// codeColor starts a mIRC color, followed by optional foreground and
+	// codeColor starts a color, followed by optional foreground and
 	// background numbers.
 	codeColor = "\x03"
 	// codeHexColor starts a hex color, followed by optional RRGGBB values.
