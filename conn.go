@@ -243,7 +243,9 @@ func (b *Backend) writeEvent(e *pb.ChatEvent) {
 }
 
 func (b *Backend) handleIngest(ctx context.Context) {
-	ingestStream, err := b.inner.IngestEvents("irc", b.id)
+	ingestStream, err := b.inner.IngestEventsWithHello(&pb.HelloChatEvent{
+		BackendInfo: &pb.HelloChatEvent_Backend{Type: "irc", Id: b.id, DisplayName: "IRC"},
+	})
 	if err != nil {
 		b.logger.Warn().Err(err).Msg("got error while calling ingest events")
 		return
