@@ -13,7 +13,13 @@ import (
 )
 
 func TestRenderBlock(t *testing.T) {
-	text := seabird.NewTextBlock
+	// Core fills in Plain before a backend sees a block, and the renderer
+	// relies on it for links.
+	text := func(s string) *pb.Block {
+		block := seabird.NewTextBlock(s)
+		block.Plain = s
+		return block
+	}
 
 	tests := []struct {
 		name string

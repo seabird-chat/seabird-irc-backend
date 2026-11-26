@@ -46,7 +46,7 @@
 
             src = ./.;
 
-            vendorHash = "sha256-ftjve9Bx86RmaBLw9QKZ4MG2bqOiXDoD6Lx1wY2rMC0=";
+            vendorHash = "sha256-AE8zx2788jsN6rP+/Dh437NvyhQst2BQhlVIvw0Taes=";
 
             subPackages = [ "cmd/${pname}" ];
 
