@@ -61,6 +61,15 @@
               pkgs.go
               pkgs.gopls
               pkgs.protobuf
+
+              # IRC server for the integration tests. nixpkgs marks it
+              # Linux-only because a test fails on darwin; the server works.
+              (pkgs.ergochat.overrideAttrs (old: {
+                doCheck = false;
+                meta = old.meta // {
+                  platforms = pkgs.lib.platforms.unix;
+                };
+              }))
             ];
           };
         };
