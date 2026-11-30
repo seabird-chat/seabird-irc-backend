@@ -14,7 +14,11 @@ import (
 
 	"github.com/seabird-chat/seabird-go"
 	"github.com/seabird-chat/seabird-go/pb"
+
+	"github.com/seabird-chat/seabird-irc-backend/internal/ircx"
 )
+
+const connectTimeout = 15 * time.Second
 
 type IRCConfig struct {
 	IRCHost           string
@@ -44,8 +48,7 @@ type Backend struct {
 	lastNickCheck     time.Time
 	nickCheckDuration time.Duration
 	logger            zerolog.Logger
-	ircSendLock       sync.Mutex
-	irc               *irc.Client
+	irc               *ircx.Client
 	inner             *seabird.ChatIngestClient
 	outputStream      chan *pb.ChatEvent
 	requestsLock      sync.Mutex
@@ -72,29 +75,47 @@ func New(config IRCConfig) (*Backend, error) {
 		requests:          make(map[string]*pb.ChatRequest),
 	}
 
-	b.irc, err = newIRCClient(&config, irc.HandlerFunc(b.ircHandler))
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
+
+	nc, err := ircx.Dial(ctx, config.IRCHost)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create new irc client: %w", err)
+		return nil, fmt.Errorf("failed to connect to irc: %w", err)
+	}
+
+	ircConfig := ircx.Config{
+		Nick:    config.Nick,
+		User:    config.User,
+		Name:    config.Name,
+		Pass:    config.Pass,
+		Handler: ircx.HandlerFunc(b.ircHandler),
+		TraceRead: func(m *irc.Message, err error) {
+			var pe *ircx.ParseError
+			switch {
+			case errors.As(err, &pe):
+				b.logger.Warn().Err(err).Msg("failed to parse irc message")
+			case err == nil && config.Debug:
+				b.logger.Debug().Msgf("<-- %s", m)
+			}
+		},
 	}
 
 	if config.Debug {
-		b.irc.Conn.Writer.DebugCallback = func(line string) {
-			b.logger.Debug().Msgf("--> %s", strings.TrimRight(line, "\r\n"))
-		}
-
-		b.irc.Conn.Reader.DebugCallback = func(line string) {
-			b.logger.Debug().Msgf("<-- %s", strings.TrimRight(line, "\r\n"))
+		ircConfig.TraceWrite = func(m *irc.Message, err error) {
+			b.logger.Debug().Err(err).Msgf("--> %s", m)
 		}
 	}
+
+	b.irc = ircx.NewClient(nc, ircConfig)
 
 	return b, nil
 }
 
-func (b *Backend) ircHandler(c *irc.Client, msg *irc.Message) {
+func (b *Backend) ircHandler(ctx context.Context, c *ircx.Client, msg *irc.Message) {
 	switch msg.Command {
 	case "001":
 		if b.nickservPass != "" {
-			_ = b.writeIRCMessage(&irc.Message{
+			_ = b.writeIRCMessage(ctx, &irc.Message{
 				Command: "PRIVMSG",
 				Params: []string{
 					"NickServ",
@@ -104,7 +125,7 @@ func (b *Backend) ircHandler(c *irc.Client, msg *irc.Message) {
 		}
 
 		for _, channel := range b.channels {
-			_ = b.writeIRCMessage(&irc.Message{
+			_ = b.writeIRCMessage(ctx, &irc.Message{
 				Command: "JOIN",
 				Params:  []string{channel},
 			}, nil)
@@ -134,7 +155,7 @@ func (b *Backend) ircHandler(c *irc.Client, msg *irc.Message) {
 		b.handlePong(msg.Trailing())
 	case "QUIT":
 		if msg.Prefix.User == b.targetNick {
-			b.checkCurrentNick()
+			b.checkCurrentNick(ctx)
 		}
 	case irc.RPL_TOPIC:
 		b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_ChangeChannel{ChangeChannel: &pb.ChangeChannelChatEvent{
@@ -146,18 +167,18 @@ func (b *Backend) ircHandler(c *irc.Client, msg *irc.Message) {
 	}
 
 	if time.Since(b.lastNickCheck) > b.nickCheckDuration {
-		b.checkCurrentNick()
+		b.checkCurrentNick(ctx)
 	}
 }
 
-func (b *Backend) checkCurrentNick() {
+func (b *Backend) checkCurrentNick(ctx context.Context) {
 	currentNick := b.irc.CurrentNick()
 	if currentNick != b.targetNick {
 		b.logger.Warn().
 			Str("target_nick", b.targetNick).
 			Str("current_nick", currentNick).
 			Msg("Current nick doesn't match target nick, trying to change NICK")
-		b.writeIRCMessage(&irc.Message{
+		_ = b.writeIRCMessage(ctx, &irc.Message{
 			Command: "NICK",
 			Params:  []string{b.targetNick},
 		}, nil)
@@ -204,20 +225,20 @@ func (b *Backend) handlePong(id string) {
 		// always true.
 		b.writeSuccess(id)
 	case *pb.ChatRequest_JoinChannel:
-		if b.irc.Tracker.GetChannel(v.JoinChannel.ChannelName) != nil {
+		if _, ok := b.irc.Channel(v.JoinChannel.ChannelName); ok {
 			b.writeSuccess(id)
 		} else {
 			b.writeFailure(id)
 		}
 	case *pb.ChatRequest_LeaveChannel:
-		if b.irc.Tracker.GetChannel(v.LeaveChannel.ChannelId) == nil {
+		if _, ok := b.irc.Channel(v.LeaveChannel.ChannelId); !ok {
 			b.writeSuccess(id)
 		} else {
 			b.writeFailure(id)
 		}
 	case *pb.ChatRequest_UpdateChannelInfo:
-		info := b.irc.Tracker.GetChannel(v.UpdateChannelInfo.ChannelId)
-		if info != nil && info.Topic == v.UpdateChannelInfo.Topic {
+		info, ok := b.irc.Channel(v.UpdateChannelInfo.ChannelId)
+		if ok && info.Topic == v.UpdateChannelInfo.Topic {
 			b.writeSuccess(id)
 		} else {
 			b.writeFailure(id)
@@ -251,28 +272,21 @@ func (b *Backend) handleIngest(ctx context.Context) {
 		return
 	}
 
-	// Send any events we need in order to update the state of core. Note
-	// that we separately acquire the RLock so no changes can come in
-	// between the ListChannels and GetChannel calls.
-	b.irc.Tracker.RLock()
-	channels := b.irc.Tracker.ListChannels()
-	for _, channelName := range channels {
-		if channel := b.irc.Tracker.GetChannel(channelName); channel != nil {
-			err = ingestStream.Send(&pb.ChatEvent{
-				Inner: &pb.ChatEvent_JoinChannel{
-					JoinChannel: &pb.JoinChannelChatEvent{
-						ChannelId:   channel.Name,
-						DisplayName: channel.Name,
-						Topic:       channel.Topic,
-					},
+	// Send any events we need in order to update the state of core.
+	for _, channel := range b.irc.Channels() {
+		err = ingestStream.Send(&pb.ChatEvent{
+			Inner: &pb.ChatEvent_JoinChannel{
+				JoinChannel: &pb.JoinChannelChatEvent{
+					ChannelId:   channel.Name,
+					DisplayName: channel.Name,
+					Topic:       channel.Topic,
 				},
-			})
-			if err != nil {
-				break
-			}
+			},
+		})
+		if err != nil {
+			break
 		}
 	}
-	b.irc.Tracker.RUnlock()
 
 	if err != nil {
 		b.logger.Warn().Err(err).Msg("got error while sending initial state")
@@ -297,64 +311,31 @@ func (b *Backend) handleIngest(ctx context.Context) {
 			}
 
 			switch v := msg.Inner.(type) {
+			// Actions are sent a line at a time, so they're always wrapped.
 			case *pb.ChatRequest_PerformAction:
-				for _, line := range renderLines(v.PerformAction.Text, v.PerformAction.RootBlock) {
-					innerErr := b.writeIRCMessage(&irc.Message{
-						Command: "PRIVMSG",
-						Params: []string{
-							v.PerformAction.ChannelId,
-							fmt.Sprintf("\x01ACTION %s\x01", line),
-						},
-					}, msg)
-					if err == nil {
-						err = innerErr
-					}
-				}
+				err = b.writeText(ctx, b.irc.Action, v.PerformAction.ChannelId,
+					strings.Join(renderLines(v.PerformAction.Text, v.PerformAction.RootBlock), "\n"), msg)
 			case *pb.ChatRequest_PerformPrivateAction:
-				for _, line := range renderLines(v.PerformPrivateAction.Text, v.PerformPrivateAction.RootBlock) {
-					innerErr := b.writeIRCMessage(&irc.Message{
-						Command: "PRIVMSG",
-						Params: []string{
-							v.PerformPrivateAction.UserId,
-							fmt.Sprintf("\x01ACTION %s\x01", line),
-						},
-					}, msg)
-					if err == nil {
-						err = innerErr
-					}
-				}
+				err = b.writeText(ctx, b.irc.Action, v.PerformPrivateAction.UserId,
+					strings.Join(renderLines(v.PerformPrivateAction.Text, v.PerformPrivateAction.RootBlock), "\n"), msg)
 			case *pb.ChatRequest_SendMessage:
-				for _, line := range renderLines(v.SendMessage.Text, v.SendMessage.RootBlock) {
-					innerErr := b.writeIRCMessage(&irc.Message{
-						Command: "PRIVMSG",
-						Params:  []string{v.SendMessage.ChannelId, line},
-					}, msg)
-					if err == nil {
-						err = innerErr
-					}
-				}
+				err = b.writeText(ctx, b.irc.Privmsg, v.SendMessage.ChannelId,
+					b.renderText(v.SendMessage.Text, v.SendMessage.RootBlock), msg)
 			case *pb.ChatRequest_SendPrivateMessage:
-				for _, line := range renderLines(v.SendPrivateMessage.Text, v.SendPrivateMessage.RootBlock) {
-					innerErr := b.writeIRCMessage(&irc.Message{
-						Command: "PRIVMSG",
-						Params:  []string{v.SendPrivateMessage.UserId, line},
-					}, msg)
-					if err == nil {
-						err = innerErr
-					}
-				}
+				err = b.writeText(ctx, b.irc.Privmsg, v.SendPrivateMessage.UserId,
+					b.renderText(v.SendPrivateMessage.Text, v.SendPrivateMessage.RootBlock), msg)
 			case *pb.ChatRequest_JoinChannel:
-				err = b.writeIRCMessage(&irc.Message{
+				err = b.writeIRCMessage(ctx, &irc.Message{
 					Command: "JOIN",
 					Params:  []string{v.JoinChannel.ChannelName},
 				}, msg)
 			case *pb.ChatRequest_LeaveChannel:
-				err = b.writeIRCMessage(&irc.Message{
+				err = b.writeIRCMessage(ctx, &irc.Message{
 					Command: "PART",
 					Params:  []string{v.LeaveChannel.ChannelId},
 				}, msg)
 			case *pb.ChatRequest_UpdateChannelInfo:
-				err = b.writeIRCMessage(&irc.Message{
+				err = b.writeIRCMessage(ctx, &irc.Message{
 					Command: "TOPIC",
 					Params:  []string{v.UpdateChannelInfo.ChannelId, v.UpdateChannelInfo.Topic},
 				}, msg)
@@ -402,7 +383,7 @@ func (b *Backend) Run() error {
 	errGroup, ctx := errgroup.WithContext(context.Background())
 
 	errGroup.Go(func() error { return b.runGrpc(ctx) })
-	errGroup.Go(func() error { return b.irc.RunContext(ctx) })
+	errGroup.Go(func() error { return b.irc.Run(ctx) })
 
 	return errGroup.Wait()
 }

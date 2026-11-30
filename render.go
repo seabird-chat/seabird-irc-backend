@@ -1,6 +1,7 @@
 package seabird_irc
 
 import (
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,9 +45,20 @@ type logicalLine struct {
 // message.
 type document []logicalLine
 
-// renderLines returns the IRC lines to send for a message. If root is set it is
-// rendered with IRC formatting codes, otherwise text is split on newlines.
+// renderLines returns the IRC lines to send for a message, each at most
+// maxLineBytes. If root is set it is rendered with IRC formatting codes,
+// otherwise text is split on newlines.
 func renderLines(text string, root *pb.Block) []string {
+	return render(text, root, maxLineBytes)
+}
+
+// renderUnwrapped is renderLines without wrapping long lines, for sending
+// in a multiline batch, which splits long lines without breaking them.
+func renderUnwrapped(text string, root *pb.Block) []string {
+	return render(text, root, math.MaxInt)
+}
+
+func render(text string, root *pb.Block, width int) []string {
 	if root == nil {
 		return splitLines(text)
 	}
@@ -56,7 +68,7 @@ func renderLines(text string, root *pb.Block) []string {
 
 	var out []string
 	for _, line := range doc {
-		out = append(out, line.wrap()...)
+		out = append(out, line.wrap(width)...)
 	}
 
 	return out
@@ -228,11 +240,11 @@ func styleTransition(from, to style) string {
 	return sb.String()
 }
 
-// wrap encodes the line as IRC lines of at most maxLineBytes, including
+// wrap encodes the line as IRC lines of at most width bytes, including
 // prefixes and formatting codes. Each returned line is self-contained:
 // formatting open at a wrap is closed at the end of the line and reopened on
 // the next.
-func (line logicalLine) wrap() []string {
+func (line logicalLine) wrap(width int) []string {
 	var (
 		out     []string
 		buf     strings.Builder
@@ -269,7 +281,7 @@ func (line logicalLine) wrap() []string {
 			// Prefixes are capped, so there is always room for some text on an
 			// empty line.
 			codes := styleTransition(current, seg.style)
-			available := maxLineBytes - buf.Len() - len(codes)
+			available := width - buf.Len() - len(codes)
 			if seg.style != 0 {
 				available -= len(codeReset)
 			}

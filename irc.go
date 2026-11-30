@@ -1,17 +1,15 @@
 package seabird_irc
 
 import (
-	"crypto/tls"
-	"fmt"
-	"io"
-	"net"
-	"net/url"
+	"context"
+	"errors"
 	"strings"
-	"time"
 
 	"gopkg.in/irc.v4"
 
 	"github.com/seabird-chat/seabird-go/pb"
+
+	"github.com/seabird-chat/seabird-irc-backend/internal/ircx"
 )
 
 type CTCPMessage struct {
@@ -38,67 +36,13 @@ func parseCtcp(msg *irc.Message) (*CTCPMessage, bool) {
 	return ret, true
 }
 
-func newIRCClient(config *IRCConfig, handler irc.Handler) (*irc.Client, error) {
-	ircUrl, err := url.Parse(config.IRCHost)
-	if err != nil {
-		return nil, err
-	}
-
-	hostname := ircUrl.Hostname()
-	port := ircUrl.Port()
-
-	var c io.ReadWriteCloser
-
-	switch ircUrl.Scheme {
-	case "irc":
-		if port == "" {
-			port = "6667"
-		}
-
-		c, err = net.Dial("tcp", fmt.Sprintf("%s:%s", hostname, port))
-	case "ircs":
-		if port == "" {
-			port = "6697"
-		}
-
-		c, err = tls.Dial("tcp", fmt.Sprintf("%s:%s", hostname, port), nil)
-	case "ircs+unsafe":
-		if port == "" {
-			port = "6697"
-		}
-
-		c, err = tls.Dial("tcp", fmt.Sprintf("%s:%s", hostname, port), &tls.Config{
-			InsecureSkipVerify: true,
-		})
-	default:
-		return nil, fmt.Errorf("unknown irc scheme %s", ircUrl.Scheme)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	return irc.NewClient(c, irc.ClientConfig{
-		Nick:          config.Nick,
-		User:          config.User,
-		Name:          config.Name,
-		Pass:          config.Pass,
-		EnableTracker: true,
-		PingFrequency: 60 * time.Second,
-		PingTimeout:   10 * time.Second,
-		SendLimit:     1 * time.Second,
-		SendBurst:     10,
-		Handler:       handler,
-	}), nil
-}
-
-func (b *Backend) writeIRCMessage(m *irc.Message, msg *pb.ChatRequest) error {
-	b.ircSendLock.Lock()
-	defer b.ircSendLock.Unlock()
-
-	err := b.irc.WriteMessage(m)
-	if err != nil {
-		b.logger.Warn().Err(err).Msg("failed to write message to IRC")
+// writeIRCMessage sends m. If msg is a request with an ID, it's followed
+// by a PING carrying that ID, so the PONG tells us when m was processed.
+// m may be nil to send only the PING.
+func (b *Backend) writeIRCMessage(ctx context.Context, m *irc.Message, msg *pb.ChatRequest) error {
+	var msgs []*irc.Message
+	if m != nil {
+		msgs = append(msgs, m)
 	}
 
 	if msg != nil && msg.Id != "" {
@@ -106,14 +50,52 @@ func (b *Backend) writeIRCMessage(m *irc.Message, msg *pb.ChatRequest) error {
 		b.requests[msg.Id] = msg
 		b.requestsLock.Unlock()
 
-		err = b.irc.WriteMessage(&irc.Message{
+		msgs = append(msgs, &irc.Message{
 			Command: "PING",
 			Params:  []string{msg.Id},
 		})
-		if err != nil {
-			b.logger.Warn().Err(err).Msg("failed to write ping message to IRC")
+	}
+
+	return b.checkSend(b.irc.Send(ctx, msgs...), msg)
+}
+
+// writeText sends text to target with send, such as Client.Privmsg,
+// followed by msg's PING as in writeIRCMessage. The client queues
+// everything in order, so the PONG still comes after all of the text.
+func (b *Backend) writeText(ctx context.Context, send func(context.Context, string, string) error, target, text string, msg *pb.ChatRequest) error {
+	if err := send(ctx, target, text); err != nil {
+		return b.checkSend(err, msg)
+	}
+
+	return b.writeIRCMessage(ctx, nil, msg)
+}
+
+// checkSend handles an error from sending for msg. A message that can't be
+// sent fails its request, but shouldn't end the ingest stream.
+func (b *Backend) checkSend(err error, msg *pb.ChatRequest) error {
+	if errors.Is(err, ircx.ErrInvalidMessage) {
+		b.logger.Warn().Err(err).Msg("dropping invalid IRC message")
+		if msg != nil && msg.Id != "" {
+			b.popRequest(msg.Id)
+			b.writeFailure(msg.Id)
 		}
+		return nil
+	}
+
+	if err != nil {
+		b.logger.Warn().Err(err).Msg("failed to write message to IRC")
 	}
 
 	return err
+}
+
+// renderText returns the text to send for a message. With multiline, the
+// client splits long lines so they arrive intact, so they aren't wrapped
+// here.
+func (b *Backend) renderText(text string, root *pb.Block) string {
+	if b.irc.MultilineEnabled() {
+		return strings.Join(renderUnwrapped(text, root), "\n")
+	}
+
+	return strings.Join(renderLines(text, root), "\n")
 }
