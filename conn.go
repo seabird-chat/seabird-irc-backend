@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -51,8 +50,6 @@ type Backend struct {
 	irc               *ircx.Client
 	inner             *seabird.ChatIngestClient
 	outputStream      chan *pb.ChatEvent
-	requestsLock      sync.Mutex
-	requests          map[string]*pb.ChatRequest
 }
 
 func New(config IRCConfig) (*Backend, error) {
@@ -72,7 +69,6 @@ func New(config IRCConfig) (*Backend, error) {
 		nickCheckDuration: config.NickCheckDuration,
 		inner:             client,
 		outputStream:      make(chan *pb.ChatEvent, 10),
-		requests:          make(map[string]*pb.ChatRequest),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
@@ -151,8 +147,6 @@ func (b *Backend) ircHandler(ctx context.Context, c *ircx.Client, msg *irc.Messa
 				ChannelId: msg.Params[0],
 			}}})
 		}
-	case "PONG":
-		b.handlePong(msg.Trailing())
 	case "QUIT":
 		if msg.Prefix.User == b.targetNick {
 			b.checkCurrentNick(ctx)
@@ -187,15 +181,6 @@ func (b *Backend) checkCurrentNick(ctx context.Context) {
 	b.lastNickCheck = time.Now()
 }
 
-func (b *Backend) popRequest(id string) *pb.ChatRequest {
-	b.requestsLock.Lock()
-	defer b.requestsLock.Unlock()
-
-	ret := b.requests[id]
-	delete(b.requests, id)
-	return ret
-}
-
 func (b *Backend) writeSuccess(id string) {
 	b.writeEvent(&pb.ChatEvent{
 		Id:    id,
@@ -210,9 +195,14 @@ func (b *Backend) writeFailure(id string) {
 	})
 }
 
-func (b *Backend) handlePong(id string) {
-	req := b.popRequest(id)
-	if req == nil {
+// confirm waits for the server to process req, then reports whether it
+// worked, judging by the state the server left us in.
+func (b *Backend) confirm(ctx context.Context, req *pb.ChatRequest) {
+	id := req.Id
+
+	if err := b.irc.Sync(ctx); err != nil {
+		b.logger.Warn().Err(err).Str("id", id).Msg("failed to confirm request")
+		b.writeFailure(id)
 		return
 	}
 
@@ -244,7 +234,7 @@ func (b *Backend) handlePong(id string) {
 			b.writeFailure(id)
 		}
 	default:
-		b.logger.Warn().Msgf("unknown request type in pong handler: %T", req)
+		b.logger.Warn().Msgf("unknown request type to confirm: %T", req)
 	}
 }
 

@@ -36,57 +36,41 @@ func parseCtcp(msg *irc.Message) (*CTCPMessage, bool) {
 	return ret, true
 }
 
-// writeIRCMessage sends m. If msg is a request with an ID, it's followed
-// by a PING carrying that ID, so the PONG tells us when m was processed.
-// m may be nil to send only the PING.
+// writeIRCMessage sends m, then reports the result of msg, if it's a
+// request with an ID, as in finish.
 func (b *Backend) writeIRCMessage(ctx context.Context, m *irc.Message, msg *pb.ChatRequest) error {
-	var msgs []*irc.Message
-	if m != nil {
-		msgs = append(msgs, m)
-	}
-
-	if msg != nil && msg.Id != "" {
-		b.requestsLock.Lock()
-		b.requests[msg.Id] = msg
-		b.requestsLock.Unlock()
-
-		msgs = append(msgs, &irc.Message{
-			Command: "PING",
-			Params:  []string{msg.Id},
-		})
-	}
-
-	return b.checkSend(b.irc.Send(ctx, msgs...), msg)
+	return b.finish(ctx, b.irc.Send(ctx, m), msg)
 }
 
-// writeText sends text to target with send, such as Client.Privmsg,
-// followed by msg's PING as in writeIRCMessage. The client queues
-// everything in order, so the PONG still comes after all of the text.
+// writeText sends text to target with send, such as Client.Privmsg, then
+// reports the result of msg as in finish.
 func (b *Backend) writeText(ctx context.Context, send func(context.Context, string, string) error, target, text string, msg *pb.ChatRequest) error {
-	if err := send(ctx, target, text); err != nil {
-		return b.checkSend(err, msg)
-	}
-
-	return b.writeIRCMessage(ctx, nil, msg)
+	return b.finish(ctx, send(ctx, target, text), msg)
 }
 
-// checkSend handles an error from sending for msg. A message that can't be
-// sent fails its request, but shouldn't end the ingest stream.
-func (b *Backend) checkSend(err error, msg *pb.ChatRequest) error {
+// finish handles err from sending for msg. A message that can't be sent
+// fails its request, but shouldn't end the ingest stream. Otherwise the
+// result is reported once the server has processed what was sent.
+func (b *Backend) finish(ctx context.Context, err error, msg *pb.ChatRequest) error {
+	hasID := msg != nil && msg.Id != ""
+
 	if errors.Is(err, ircx.ErrInvalidMessage) {
 		b.logger.Warn().Err(err).Msg("dropping invalid IRC message")
-		if msg != nil && msg.Id != "" {
-			b.popRequest(msg.Id)
+		if hasID {
 			b.writeFailure(msg.Id)
 		}
 		return nil
 	}
 
 	if err != nil {
-		b.logger.Warn().Err(err).Msg("failed to write message to IRC")
+		return err
 	}
 
-	return err
+	if hasID {
+		go b.confirm(ctx, msg)
+	}
+
+	return nil
 }
 
 // renderText returns the text to send for a message. With multiline, the
