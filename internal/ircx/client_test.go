@@ -328,3 +328,56 @@ func TestRunTwice(t *testing.T) {
 		t.Error("second Run() = nil, want error")
 	}
 }
+
+func TestSync(t *testing.T) {
+	s := newFakeServer(t, Config{})
+	s.register()
+
+	errc := make(chan error, 1)
+	go func() { errc <- s.client.Sync(context.Background()) }()
+
+	// The client counts CAP END as line 1, so the PING is line 2.
+	s.expect("PING ircx-pace-2")
+
+	select {
+	case err := <-errc:
+		t.Fatalf("Sync returned %v before the PONG", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	s.send(":srv PONG srv ircx-pace-2", ":srv PING after")
+	s.expect("PONG after")
+
+	if err := <-errc; err != nil {
+		t.Errorf("Sync() = %v", err)
+	}
+
+	// The PONG went to Sync, so the handler's next message is the PING.
+	select {
+	case m := <-s.msgs:
+		if m.Command != "PING" {
+			t.Errorf("handler received %q", m)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("handler received nothing")
+	}
+
+	// With nothing sent since, there's nothing to wait for.
+	if err := s.client.Sync(context.Background()); err != nil {
+		t.Errorf("Sync() = %v", err)
+	}
+
+	if err := s.client.Privmsg(context.Background(), "#a", "hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { errc <- s.client.Sync(ctx) }()
+	s.expect("PRIVMSG #a hi")
+	s.expect("PING ircx-pace-4")
+	cancel()
+
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Errorf("Sync() = %v, want %v", err, context.Canceled)
+	}
+}

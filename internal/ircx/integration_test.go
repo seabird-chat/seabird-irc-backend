@@ -170,7 +170,8 @@ func startClient(t *testing.T, addr, nick string, setup ...func(*Client)) *liveC
 		User: nick,
 		Name: "ircx test",
 
-		// Pacing is tested on its own; elsewhere it only slows tests down.
+		// A short interval keeps tests fast, while the ping-based limit
+		// still runs against a real server.
 		SendInterval: time.Millisecond,
 
 		Handler: HandlerFunc(func(_ context.Context, _ *Client, m *irc.Message) {

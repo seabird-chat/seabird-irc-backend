@@ -53,10 +53,14 @@ type Config struct {
 	PingFrequency time.Duration
 	PingTimeout   time.Duration
 
-	// SendBurst messages may be sent at once, after which sends are
-	// paced to one per SendInterval. Defaults are 10 and 1s.
-	SendInterval time.Duration
+	// SendBurst lines may be sent at once, after which sends are paced
+	// to one per SendInterval. Sending also waits, by pinging the
+	// server, whenever SendBurst lines haven't been processed yet. A
+	// multiline batch counts as one line. Defaults are 5 and 1s, and a
+	// negative SendBurst turns pacing off. Lines sent before
+	// registration aren't paced.
 	SendBurst    int
+	SendInterval time.Duration
 
 	// TraceRead, if set, is called for each message read from the
 	// connection. On a read or parse error, m is nil and err is set.
@@ -73,11 +77,9 @@ type Config struct {
 type Client struct {
 	conn  *Conn
 	cfg   Config
-	pacer pacer
+	pacer *pacer
 
-	// queue carries message groups to the writer. A nil group asks the
-	// writer to close the connection once everything ahead of it is sent.
-	queue chan []*irc.Message
+	queue chan outgoing
 	done  chan struct{}
 
 	started   atomic.Bool
@@ -96,6 +98,15 @@ type Client struct {
 	tracker    tracker
 }
 
+// outgoing is an item in the send queue: a group of messages, a Sync's
+// channel, or a request to close the connection once everything ahead of
+// it is sent.
+type outgoing struct {
+	msgs   []*irc.Message
+	synced chan struct{}
+	close  bool
+}
+
 func NewClient(nc net.Conn, cfg Config) *Client {
 	if cfg.PingFrequency == 0 {
 		cfg.PingFrequency = 60 * time.Second
@@ -103,18 +114,18 @@ func NewClient(nc net.Conn, cfg Config) *Client {
 	if cfg.PingTimeout == 0 {
 		cfg.PingTimeout = 10 * time.Second
 	}
+	if cfg.SendBurst == 0 {
+		cfg.SendBurst = 5
+	}
 	if cfg.SendInterval == 0 {
 		cfg.SendInterval = time.Second
-	}
-	if cfg.SendBurst == 0 {
-		cfg.SendBurst = 10
 	}
 
 	c := &Client{
 		conn:     NewConn(nc),
 		cfg:      cfg,
-		pacer:    pacer{interval: cfg.SendInterval, burst: cfg.SendBurst},
-		queue:    make(chan []*irc.Message, sendQueueLen),
+		pacer:    newPacer(cfg.SendInterval, cfg.SendBurst),
+		queue:    make(chan outgoing, sendQueueLen),
 		done:     make(chan struct{}),
 		nick:     cfg.Nick,
 		isupport: make(ISupport),
@@ -219,6 +230,10 @@ func (c *Client) Send(ctx context.Context, msgs ...*irc.Message) error {
 		return nil
 	}
 
+	return c.enqueue(ctx, outgoing{msgs: slices.Clone(msgs)})
+}
+
+func (c *Client) enqueue(ctx context.Context, o outgoing) error {
 	// Check first: once closed, the queue may still have room.
 	select {
 	case <-c.done:
@@ -227,7 +242,27 @@ func (c *Client) Send(ctx context.Context, msgs ...*irc.Message) error {
 	}
 
 	select {
-	case c.queue <- slices.Clone(msgs):
+	case c.queue <- o:
+		return nil
+	case <-c.done:
+		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Sync returns once the server has processed everything queued before
+// the call. It shares the PINGs the client sends to pace itself, so
+// concurrent calls cost at most one extra line. Some servers don't
+// answer PING before registration, so Sync may not return until then.
+func (c *Client) Sync(ctx context.Context) error {
+	done := make(chan struct{})
+	if err := c.enqueue(ctx, outgoing{synced: done}); err != nil {
+		return err
+	}
+
+	select {
+	case <-done:
 		return nil
 	case <-c.done:
 		return ErrClosed
@@ -243,7 +278,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	c.shutdown.Store(true)
 
 	select {
-	case c.queue <- nil:
+	case c.queue <- outgoing{close: true}:
 	case <-c.done:
 		return nil
 	case <-ctx.Done():
@@ -274,7 +309,7 @@ func (c *Client) Run(ctx context.Context) error {
 	stop := context.AfterFunc(gctx, func() { _ = c.conn.Close() })
 	defer stop()
 
-	if err := c.register(gctx); err != nil {
+	if err := c.register(); err != nil {
 		return err
 	}
 
@@ -294,7 +329,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Client) register(ctx context.Context) error {
+func (c *Client) register() error {
 	msgs := []*irc.Message{{Command: "CAP", Params: []string{"LS", "302"}}}
 	if c.cfg.Pass != "" {
 		msgs = append(msgs, &irc.Message{Command: "PASS", Params: []string{c.cfg.Pass}})
@@ -303,10 +338,6 @@ func (c *Client) register(ctx context.Context) error {
 		&irc.Message{Command: "NICK", Params: []string{c.cfg.Nick}},
 		&irc.Message{Command: "USER", Params: []string{c.cfg.User, "0", "*", c.cfg.Name}},
 	)
-
-	if err := c.pacer.wait(ctx, len(msgs)); err != nil {
-		return err
-	}
 
 	return c.write(msgs...)
 }
@@ -334,30 +365,61 @@ func (c *Client) traceRead(m *irc.Message, err error) {
 
 func (c *Client) writeLoop(ctx context.Context) error {
 	for {
-		var msgs []*irc.Message
+		var o outgoing
 		select {
-		case <-ctx.Done():
-			return nil
-		case msgs = <-c.queue:
-		}
-
-		if msgs == nil {
-			return c.conn.Close()
-		}
-
-		// Lines are paced one at a time. The group still goes out
-		// contiguously, since this is the only goroutine draining the
-		// queue.
-		for _, m := range msgs {
-			if err := c.pacer.wait(ctx, 1); err != nil {
-				return nil
+		case o = <-c.queue:
+		default:
+			// Idle, so this is when a Sync's PING goes out. Waiting
+			// until now lets Syncs queued together share one.
+			if err := c.pacer.flush(c.write); err != nil {
+				return err
 			}
 
-			if err := c.write(m); err != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			case o = <-c.queue:
+			}
+		}
+
+		switch {
+		case o.close:
+			return c.conn.Close()
+		case o.synced != nil:
+			c.pacer.sync(o.synced)
+		default:
+			if err := c.writePaced(ctx, o.msgs); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// writePaced writes msgs, pacing them once registered. The group still
+// goes out contiguously, since only the writer drains the queue.
+func (c *Client) writePaced(ctx context.Context, msgs []*irc.Message) error {
+	c.mu.Lock()
+	registered := c.registered
+	c.mu.Unlock()
+
+	// Some servers don't answer PING before registration.
+	if !registered {
+		c.pacer.sent += uint64(len(msgs))
+		return c.write(msgs...)
+	}
+
+	for _, unit := range paceUnits(msgs) {
+		if err := c.pacer.wait(ctx, c.write); err != nil {
+			return nil
+		}
+
+		if err := c.write(unit...); err != nil {
+			return err
+		}
+		c.pacer.sent += uint64(len(unit))
+	}
+
+	return nil
 }
 
 // keepalive pings the server once registered and fails if nothing at all
@@ -426,6 +488,10 @@ func (c *Client) readLoop(ctx context.Context) error {
 		c.traceRead(m, nil)
 
 		for _, m := range c.batches.handle(m) {
+			if c.pacer.handlePong(m) {
+				continue
+			}
+
 			if err := c.handle(ctx, m); err != nil {
 				return err
 			}

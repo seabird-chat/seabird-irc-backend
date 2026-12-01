@@ -38,8 +38,8 @@ func newFakeServer(t *testing.T, cfg Config, setup ...func(*Client)) *fakeServer
 	if cfg.Nick == "" {
 		cfg = Config{Nick: "nick", User: "user", Name: "Real Name"}
 	}
-	if cfg.SendInterval == 0 {
-		cfg.SendInterval = time.Millisecond
+	if cfg.SendBurst == 0 {
+		cfg.SendBurst = -1
 	}
 
 	s := &fakeServer{
