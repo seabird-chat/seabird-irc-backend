@@ -110,6 +110,76 @@ func TestEventFromPrivmsg(t *testing.T) {
 			}}},
 		},
 		{"other ctcp", ":alice!u@h PRIVMSG #chan :\x01VERSION\x01", nil},
+		{
+			"message with id",
+			"@msgid=m1 :alice!u@h PRIVMSG #chan :hello",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
+				Source: source, RootBlock: text("hello"), Id: "m1",
+			}}},
+		},
+		{
+			"reply",
+			"@msgid=m2;+reply=m1 :alice!u@h PRIVMSG #chan :hello",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
+				Source: source, RootBlock: text("hello"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"draft reply",
+			"@msgid=m2;+draft/reply=m1 :alice!u@h PRIVMSG #chan :hello",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
+				Source: source, RootBlock: text("hello"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"reply prefers the ratified tag",
+			"@msgid=m2;+draft/reply=old;+reply=m1 :alice!u@h PRIVMSG #chan :hello",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
+				Source: source, RootBlock: text("hello"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"empty reply tag",
+			"@+reply= :alice!u@h PRIVMSG #chan :hello",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
+				Source: source, RootBlock: text("hello"),
+			}}},
+		},
+		{
+			"command reply",
+			"@msgid=m2;+reply=m1 :alice!u@h PRIVMSG #chan :!cmd arg",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Command{Command: &pb.CommandEvent{
+				Source: source, Command: "cmd", Arg: "arg", Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"mention reply",
+			"@msgid=m2;+reply=m1 :alice!u@h PRIVMSG #chan :bot: hi",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Mention{Mention: &pb.MentionEvent{
+				Source: source, RootBlock: text("hi"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"action reply",
+			"@msgid=m2;+reply=m1 :alice!u@h PRIVMSG #chan :\x01ACTION waves\x01",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_Action{Action: &pb.ActionEvent{
+				Source: source, RootBlock: text("waves"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"private message reply",
+			"@msgid=m2;+reply=m1 :alice!u@h PRIVMSG bot :hello",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_PrivateMessage{PrivateMessage: &pb.PrivateMessageEvent{
+				Source: user, RootBlock: text("hello"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
+		{
+			"private action reply",
+			"@msgid=m2;+reply=m1 :alice!u@h PRIVMSG bot :\x01ACTION waves\x01",
+			&pb.ChatEvent{Inner: &pb.ChatEvent_PrivateAction{PrivateAction: &pb.PrivateActionEvent{
+				Source: user, RootBlock: text("waves"), Id: "m2", ReplyTo: &pb.MessageRef{Id: "m1"},
+			}}},
+		},
 	}
 
 	for _, tt := range tests {

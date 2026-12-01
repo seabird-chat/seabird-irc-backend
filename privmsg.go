@@ -14,6 +14,12 @@ func eventFromPrivmsg(msg *irc.Message, currentNick, cmdPrefix string) *pb.ChatE
 	sender := msg.Prefix.Name
 	user := &pb.User{Id: sender, DisplayName: sender}
 
+	// The server's msgid is the message's ID, and a reply names the message
+	// it answers by the same kind of ID. IRC doesn't say who wrote that
+	// message, so the reply has no author.
+	id := msg.Tags["msgid"]
+	replyTo := replyRef(msg.Tags)
+
 	body := msg.Trailing()
 	isAction := false
 
@@ -39,12 +45,16 @@ func eventFromPrivmsg(msg *irc.Message, currentNick, cmdPrefix string) *pb.ChatE
 			return &pb.ChatEvent{Inner: &pb.ChatEvent_PrivateAction{PrivateAction: &pb.PrivateActionEvent{
 				Source:    user,
 				RootBlock: block,
+				Id:        id,
+				ReplyTo:   replyTo,
 			}}}
 		}
 
 		return &pb.ChatEvent{Inner: &pb.ChatEvent_PrivateMessage{PrivateMessage: &pb.PrivateMessageEvent{
 			Source:    user,
 			RootBlock: block,
+			Id:        id,
+			ReplyTo:   replyTo,
 		}}}
 	}
 
@@ -55,6 +65,8 @@ func eventFromPrivmsg(msg *irc.Message, currentNick, cmdPrefix string) *pb.ChatE
 		return &pb.ChatEvent{Inner: &pb.ChatEvent_Action{Action: &pb.ActionEvent{
 			Source:    source,
 			RootBlock: block,
+			Id:        id,
+			ReplyTo:   replyTo,
 		}}}
 
 	case strings.HasPrefix(text, cmdPrefix):
@@ -67,6 +79,8 @@ func eventFromPrivmsg(msg *irc.Message, currentNick, cmdPrefix string) *pb.ChatE
 			Source:  source,
 			Command: strings.TrimPrefix(parts[0], cmdPrefix),
 			Arg:     parts[1],
+			Id:      id,
+			ReplyTo: replyTo,
 		}}}
 	}
 
@@ -76,11 +90,31 @@ func eventFromPrivmsg(msg *irc.Message, currentNick, cmdPrefix string) *pb.ChatE
 		return &pb.ChatEvent{Inner: &pb.ChatEvent_Mention{Mention: &pb.MentionEvent{
 			Source:    source,
 			RootBlock: segmentsBlock(rest),
+			Id:        id,
+			ReplyTo:   replyTo,
 		}}}
 	}
 
 	return &pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
 		Source:    source,
 		RootBlock: block,
+		Id:        id,
+		ReplyTo:   replyTo,
 	}}}
+}
+
+// replyRef returns the message a message replies to, from the client tag
+// the IRCv3 spec ratified as +reply or its draft name, +draft/reply. It
+// returns nil if the message isn't a reply.
+func replyRef(tags irc.Tags) *pb.MessageRef {
+	id := tags["+reply"]
+	if id == "" {
+		id = tags["+draft/reply"]
+	}
+
+	if id == "" {
+		return nil
+	}
+
+	return &pb.MessageRef{Id: id}
 }

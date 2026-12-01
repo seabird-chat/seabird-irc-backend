@@ -26,8 +26,8 @@ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZN
 github.com/rs/xid v1.6.0/go.mod h1:7XoLgs4eV+QndskICGsho+ADou8ySMSjJKDIan90Nz0=
 github.com/rs/zerolog v1.34.0 h1:k43nTLIwcTVQAncfCw4KZ2VY6ukYoZaBPNOE8txlOeY=
 github.com/rs/zerolog v1.34.0/go.mod h1:bJsvje4Z08ROH4Nhs5iH600c3IkWhwp44iRc54W6wYQ=
-github.com/seabird-chat/seabird-go v0.8.2 h1:RzIb2tl8Vu5MQiABI8lL/20GMjRd7mRrYyoFfC1XSxI=
-github.com/seabird-chat/seabird-go v0.8.2/go.mod h1:KQT3mMkfVMlbwdAJSK/zYsni+S8AiAH7oAbvHDcAYrk=
+github.com/seabird-chat/seabird-go v0.9.0 h1:sTeYv371fcQUkU/brYuZQfyRL0k9MXYQU3RFYv609B4=
+github.com/seabird-chat/seabird-go v0.9.0/go.mod h1:KQT3mMkfVMlbwdAJSK/zYsni+S8AiAH7oAbvHDcAYrk=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
 github.com/stretchr/objx v0.4.0/go.mod h1:YvHI0jy2hoMjB+UWwv71VJQ9isScKT/TqJzVSSt89Yw=
 github.com/stretchr/testify v1.7.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=

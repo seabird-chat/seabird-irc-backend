@@ -198,57 +198,77 @@ func (b *Backend) checkCurrentNick(ctx context.Context) {
 	b.lastNickCheck = time.Now()
 }
 
-func (b *Backend) writeSuccess(id string) {
+// writeSuccess reports that the request with the given ID worked, with the
+// IDs the server gave the message it sent, if any.
+func (b *Backend) writeSuccess(id string, messageIDs ...string) {
 	b.writeEvent(&pb.ChatEvent{
 		Id:    id,
-		Inner: &pb.ChatEvent_Success{Success: &pb.SuccessChatEvent{}},
+		Inner: &pb.ChatEvent_Success{Success: &pb.SuccessChatEvent{MessageIds: messageIDs}},
 	})
 }
 
-func (b *Backend) writeFailure(id string) {
+func (b *Backend) writeFailure(id, reason string) {
 	b.writeEvent(&pb.ChatEvent{
 		Id:    id,
-		Inner: &pb.ChatEvent_Failed{Failed: &pb.FailedChatEvent{}},
+		Inner: &pb.ChatEvent_Failed{Failed: &pb.FailedChatEvent{Reason: reason}},
 	})
 }
 
-// confirm waits for the server to process req, then reports whether it
-// worked, judging by the state the server left us in.
-func (b *Backend) confirm(ctx context.Context, req *pb.ChatRequest) {
+// confirm reports whether req worked. For a message, receipt says how the
+// server answered; for anything else it waits for the server to process
+// req, then judges by the state the server left us in.
+func (b *Backend) confirm(ctx context.Context, req *pb.ChatRequest, receipt *ircx.Receipt) {
 	id := req.Id
+
+	if receipt != nil {
+		// Without labeled responses, all we know is that the server
+		// processed the message, so that's reported as success.
+		ids, err := receipt.Wait(ctx)
+
+		// A message the server never answered for was probably delivered,
+		// and failing it would invite a retry that sends it twice. The
+		// IDs are left out since a part may be missing from them.
+		if errors.Is(err, ircx.ErrNoResponse) {
+			b.logger.Warn().Err(err).Str("id", id).Msg("no response to message send, assuming it was delivered")
+			b.writeSuccess(id)
+			return
+		}
+
+		if err != nil {
+			b.logger.Warn().Err(err).Str("id", id).Msg("message send failed")
+			b.writeFailure(id, err.Error())
+			return
+		}
+
+		b.writeSuccess(id, ids...)
+		return
+	}
 
 	if err := b.irc.Sync(ctx); err != nil {
 		b.logger.Warn().Err(err).Str("id", id).Msg("failed to confirm request")
-		b.writeFailure(id)
+		b.writeFailure(id, err.Error())
 		return
 	}
 
 	switch v := req.Inner.(type) {
-	case *pb.ChatRequest_SendMessage,
-		*pb.ChatRequest_SendPrivateMessage,
-		*pb.ChatRequest_PerformAction,
-		*pb.ChatRequest_PerformPrivateAction:
-		// TODO: we cheat and say all message sends succeeded. This is not
-		// always true.
-		b.writeSuccess(id)
 	case *pb.ChatRequest_JoinChannel:
 		if _, ok := b.irc.Channel(v.JoinChannel.ChannelName); ok {
 			b.writeSuccess(id)
 		} else {
-			b.writeFailure(id)
+			b.writeFailure(id, "channel not joined")
 		}
 	case *pb.ChatRequest_LeaveChannel:
 		if _, ok := b.irc.Channel(v.LeaveChannel.ChannelId); !ok {
 			b.writeSuccess(id)
 		} else {
-			b.writeFailure(id)
+			b.writeFailure(id, "channel not left")
 		}
 	case *pb.ChatRequest_UpdateChannelInfo:
 		info, ok := b.irc.Channel(v.UpdateChannelInfo.ChannelId)
 		if ok && info.Topic == v.UpdateChannelInfo.Topic {
 			b.writeSuccess(id)
 		} else {
-			b.writeFailure(id)
+			b.writeFailure(id, "topic not changed")
 		}
 	default:
 		b.logger.Warn().Msgf("unknown request type to confirm: %T", req)
@@ -273,6 +293,10 @@ func (b *Backend) writeEvent(e *pb.ChatEvent) {
 func (b *Backend) handleIngest(ctx context.Context) {
 	ingestStream, err := b.inner.IngestEventsWithHello(&pb.HelloChatEvent{
 		BackendInfo: &pb.HelloChatEvent_Backend{Type: "irc", Id: b.id, DisplayName: "IRC"},
+
+		// The hello goes out before caps are negotiated, so replies are
+		// always advertised and ignored when message-tags isn't enabled.
+		Features: []pb.BackendFeature{pb.BackendFeature_BACKEND_FEATURE_REPLY},
 	})
 	if err != nil {
 		b.logger.Warn().Err(err).Msg("got error while calling ingest events")
@@ -320,17 +344,19 @@ func (b *Backend) handleIngest(ctx context.Context) {
 			switch v := msg.Inner.(type) {
 			// Actions are sent a line at a time, so they're always wrapped.
 			case *pb.ChatRequest_PerformAction:
-				err = b.writeText(ctx, b.irc.Action, v.PerformAction.ChannelId,
-					strings.Join(renderLines(v.PerformAction.Text, v.PerformAction.RootBlock), "\n"), msg)
+				err = b.writeText(ctx, b.irc.SendAction, v.PerformAction.ChannelId,
+					strings.Join(renderLines(v.PerformAction.Text, v.PerformAction.RootBlock), "\n"),
+					v.PerformAction.ReplyTo, msg)
 			case *pb.ChatRequest_PerformPrivateAction:
-				err = b.writeText(ctx, b.irc.Action, v.PerformPrivateAction.UserId,
-					strings.Join(renderLines(v.PerformPrivateAction.Text, v.PerformPrivateAction.RootBlock), "\n"), msg)
+				err = b.writeText(ctx, b.irc.SendAction, v.PerformPrivateAction.UserId,
+					strings.Join(renderLines(v.PerformPrivateAction.Text, v.PerformPrivateAction.RootBlock), "\n"),
+					v.PerformPrivateAction.ReplyTo, msg)
 			case *pb.ChatRequest_SendMessage:
-				err = b.writeText(ctx, b.irc.Privmsg, v.SendMessage.ChannelId,
-					b.renderText(v.SendMessage.Text, v.SendMessage.RootBlock), msg)
+				err = b.writeText(ctx, b.irc.SendPrivmsg, v.SendMessage.ChannelId,
+					b.renderText(v.SendMessage.Text, v.SendMessage.RootBlock), v.SendMessage.ReplyTo, msg)
 			case *pb.ChatRequest_SendPrivateMessage:
-				err = b.writeText(ctx, b.irc.Privmsg, v.SendPrivateMessage.UserId,
-					b.renderText(v.SendPrivateMessage.Text, v.SendPrivateMessage.RootBlock), msg)
+				err = b.writeText(ctx, b.irc.SendPrivmsg, v.SendPrivateMessage.UserId,
+					b.renderText(v.SendPrivateMessage.Text, v.SendPrivateMessage.RootBlock), v.SendPrivateMessage.ReplyTo, msg)
 			case *pb.ChatRequest_JoinChannel:
 				err = b.writeIRCMessage(ctx, &irc.Message{
 					Command: "JOIN",

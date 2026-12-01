@@ -39,25 +39,40 @@ func parseCtcp(msg *irc.Message) (*CTCPMessage, bool) {
 // writeIRCMessage sends m, then reports the result of msg, if it's a
 // request with an ID, as in finish.
 func (b *Backend) writeIRCMessage(ctx context.Context, m *irc.Message, msg *pb.ChatRequest) error {
-	return b.finish(ctx, b.irc.Send(ctx, m), msg)
+	return b.finish(ctx, b.irc.Send(ctx, m), nil, msg)
 }
 
-// writeText sends text to target with send, such as Client.Privmsg, then
-// reports the result of msg as in finish.
-func (b *Backend) writeText(ctx context.Context, send func(context.Context, string, string) error, target, text string, msg *pb.ChatRequest) error {
-	return b.finish(ctx, send(ctx, target, text), msg)
+// writeText sends text to target with send, such as Client.SendPrivmsg, as
+// a reply to replyTo if it names a message. It then reports the result of
+// msg as in finish.
+func (b *Backend) writeText(ctx context.Context, send func(context.Context, string, string, ircx.SendOptions) (*ircx.Receipt, error), target, text string, replyTo *pb.ReplyTarget, msg *pb.ChatRequest) error {
+	receipt, err := send(ctx, target, text, ircx.SendOptions{Tags: replyTags(replyTo)})
+	return b.finish(ctx, err, receipt, msg)
+}
+
+// replyTags returns the client tags that make a message a reply to the
+// message replyTo names, or nil if it doesn't name one. Servers drop client
+// tags they don't know, and some only know the draft name, so both are sent.
+func replyTags(replyTo *pb.ReplyTarget) irc.Tags {
+	id := replyTo.GetMessageId()
+	if id == "" {
+		return nil
+	}
+
+	return irc.Tags{"+draft/reply": id, "+reply": id}
 }
 
 // finish handles err from sending for msg. A message that can't be sent
 // fails its request, but shouldn't end the ingest stream. Otherwise the
-// result is reported once the server has processed what was sent.
-func (b *Backend) finish(ctx context.Context, err error, msg *pb.ChatRequest) error {
+// result is reported once the server has processed what was sent, using
+// receipt if it's a message.
+func (b *Backend) finish(ctx context.Context, err error, receipt *ircx.Receipt, msg *pb.ChatRequest) error {
 	hasID := msg != nil && msg.Id != ""
 
 	if errors.Is(err, ircx.ErrInvalidMessage) {
 		b.logger.Warn().Err(err).Msg("dropping invalid IRC message")
 		if hasID {
-			b.writeFailure(msg.Id)
+			b.writeFailure(msg.Id, err.Error())
 		}
 		return nil
 	}
@@ -67,7 +82,7 @@ func (b *Backend) finish(ctx context.Context, err error, msg *pb.ChatRequest) er
 	}
 
 	if hasID {
-		go b.confirm(ctx, msg)
+		go b.confirm(ctx, msg, receipt)
 	}
 
 	return nil
