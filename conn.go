@@ -2,6 +2,7 @@ package seabird_irc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/seabird-chat/seabird-go/pb"
 
 	"github.com/seabird-chat/seabird-irc-backend/internal/ircx"
+	"github.com/seabird-chat/seabird-irc-backend/internal/ircx/sasl"
 )
 
 const connectTimeout = 15 * time.Second
@@ -31,6 +33,14 @@ type IRCConfig struct {
 	CommandPrefix     string
 	Channels          []string
 	NickCheckDuration time.Duration
+
+	// SASLPass enables SASL PLAIN as SASLUser. Otherwise, with a client
+	// certificate from the TLSCert and TLSKey files, SASL EXTERNAL is
+	// used.
+	SASLUser string
+	SASLPass string
+	TLSCert  string
+	TLSKey   string
 
 	Logger zerolog.Logger
 
@@ -74,7 +84,26 @@ func New(config IRCConfig) (*Backend, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	defer cancel()
 
-	nc, err := ircx.Dial(ctx, config.IRCHost)
+	var dialer ircx.Dialer
+	var mech sasl.Client
+
+	switch {
+	case config.SASLPass != "":
+		mech = sasl.NewPlainClient("", config.SASLUser, config.SASLPass)
+	case config.TLSCert != "":
+		mech = sasl.NewExternalClient("")
+	}
+
+	if config.TLSCert != "" {
+		cert, err := tls.LoadX509KeyPair(config.TLSCert, config.TLSKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load client certificate: %w", err)
+		}
+
+		dialer.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+	}
+
+	nc, err := dialer.Dial(ctx, config.IRCHost)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to irc: %w", err)
 	}
@@ -84,6 +113,7 @@ func New(config IRCConfig) (*Backend, error) {
 		User:    config.User,
 		Name:    config.Name,
 		Pass:    config.Pass,
+		SASL:    mech,
 		Handler: ircx.HandlerFunc(b.ircHandler),
 		TraceRead: func(m *irc.Message, err error) {
 			var pe *ircx.ParseError
