@@ -597,3 +597,198 @@ func TestErgoSASLExternal(t *testing.T) {
 		t.Errorf("Run() = %v, want a SASLError", bad.err)
 	}
 }
+
+// waitReceipt waits on r with a test deadline.
+func waitReceipt(t *testing.T, r *Receipt) ([]string, error) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	return r.Wait(ctx)
+}
+
+// ownMessages returns the PRIVMSGs and NOTICEs lc's handler has received
+// from lc's own nick.
+func (lc *liveClient) ownMessages(t *testing.T) []*irc.Message {
+	t.Helper()
+
+	// Everything the server sent before answering has been handled.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := lc.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var own []*irc.Message
+	for {
+		select {
+		case m := <-lc.msgs:
+			if isText(m) && m.Prefix.Name == lc.CurrentNick() {
+				own = append(own, m)
+			}
+		default:
+			return own
+		}
+	}
+}
+
+func TestErgoReply(t *testing.T) {
+	addr := startErgo(t)
+	alice := connect(t, addr, "alice")
+	bob := connect(t, addr, "bob")
+
+	for _, c := range []*liveClient{alice, bob} {
+		if !c.tracking() {
+			t.Fatalf("sends aren't tracked: %v", c.Caps().Enabled)
+		}
+
+		c.send(t, "JOIN", "#test")
+		c.waitFor(t, isCommand(irc.RPL_ENDOFNAMES, c.CurrentNick(), "#test"))
+	}
+
+	ctx := context.Background()
+
+	r, err := alice.SendPrivmsg(ctx, "#test", "hello", SendOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := waitReceipt(t, r)
+	if err != nil || len(ids) != 1 || ids[0] == "" {
+		t.Fatalf("Wait() = %v, %v, want one ID", ids, err)
+	}
+
+	m := bob.waitFor(t, isCommand("PRIVMSG", "#test"))
+	if got := m.Tags["msgid"]; got != ids[0] {
+		t.Errorf("bob saw msgid %q, alice was told %q", got, ids[0])
+	}
+
+	// Bob replies to alice's message in a channel, then she replies to
+	// his in private.
+	reply := SendOptions{Tags: irc.Tags{"+draft/reply": ids[0], "+reply": ids[0]}}
+	r, err = bob.SendPrivmsg(ctx, "#test", "hi alice", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobIDs, err := waitReceipt(t, r)
+	if err != nil || len(bobIDs) != 1 {
+		t.Fatalf("Wait() = %v, %v, want one ID", bobIDs, err)
+	}
+
+	m = alice.waitFor(t, isCommand("PRIVMSG", "#test"))
+	if m.Tags["msgid"] != bobIDs[0] || m.Tags["+reply"] != ids[0] || m.Tags["+draft/reply"] != ids[0] {
+		t.Errorf("alice got tags %v, want msgid %s replying to %s", m.Tags, bobIDs[0], ids[0])
+	}
+
+	reply = SendOptions{Tags: irc.Tags{"+reply": bobIDs[0]}}
+	r, err = alice.SendAction(ctx, "bob", "waves\nbows", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err = waitReceipt(t, r)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("Wait() = %v, %v, want two IDs", ids, err)
+	}
+
+	for i, want := range []string{"\x01ACTION waves\x01", "\x01ACTION bows\x01"} {
+		m = bob.waitFor(t, isCommand("PRIVMSG", "bob"))
+		if m.Trailing() != want || m.Tags["msgid"] != ids[i] {
+			t.Errorf("bob got %q with msgid %q, want %q with %q", m.Trailing(), m.Tags["msgid"], want, ids[i])
+		}
+
+		wantReply := ""
+		if i == 0 {
+			wantReply = bobIDs[0]
+		}
+		if got := m.Tags["+reply"]; got != wantReply {
+			t.Errorf("line %d replies to %q, want %q", i, got, wantReply)
+		}
+	}
+
+	// Neither client's handler was handed an echo of its own messages.
+	for _, c := range []*liveClient{alice, bob} {
+		if own := c.ownMessages(t); len(own) != 0 {
+			t.Errorf("%s was delivered its own messages: %v", c.CurrentNick(), own)
+		}
+	}
+}
+
+func TestErgoReplyMultiline(t *testing.T) {
+	addr := startErgo(t)
+	alice := connect(t, addr, "alice")
+	bob := connect(t, addr, "bob")
+
+	for _, c := range []*liveClient{alice, bob} {
+		c.send(t, "JOIN", "#test")
+		c.waitFor(t, isCommand(irc.RPL_ENDOFNAMES, c.CurrentNick(), "#test"))
+	}
+
+	ctx := context.Background()
+
+	r, err := alice.SendPrivmsg(ctx, "#test", "first", SendOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := waitReceipt(t, r)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("Wait() = %v, %v, want one ID", first, err)
+	}
+	bob.waitFor(t, isCommand("PRIVMSG", "#test"))
+
+	// A reply sent as one batch carries its tags on the BATCH line, which
+	// is where the joined message gets them from.
+	reply := SendOptions{Tags: irc.Tags{"+draft/reply": first[0], "+reply": first[0]}}
+	r, err = bob.SendPrivmsg(ctx, "#test", "line one\nline two", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := waitReceipt(t, r)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("Wait() = %v, %v, want one ID", ids, err)
+	}
+
+	m := alice.waitFor(t, isCommand("PRIVMSG", "#test"))
+	if m.Trailing() != "line one\nline two" || m.Tags["msgid"] != ids[0] || m.Tags["+reply"] != first[0] {
+		t.Errorf("alice got %q with tags %v, want msgid %s replying to %s", m.Trailing(), m.Tags, ids[0], first[0])
+	}
+
+	if own := bob.ownMessages(t); len(own) != 0 {
+		t.Errorf("bob was delivered his own multiline echo: %v", own)
+	}
+}
+
+func TestErgoSendFailures(t *testing.T) {
+	addr := startErgo(t)
+	alice := connect(t, addr, "alice")
+	connect(t, addr, "bob").send(t, "JOIN", "#closed")
+
+	ctx := context.Background()
+
+	tests := []struct {
+		name   string
+		target string
+		text   string
+		code   string
+	}{
+		{"no such nick", "nobody", "hello", irc.ERR_NOSUCHNICK},
+		{"no such channel", "#nowhere", "hello", irc.ERR_NOSUCHCHANNEL},
+		{"cannot send to channel", "#closed", "hello", irc.ERR_CANNOTSENDTOCHAN},
+		{"multiline", "#closed", "hello\nthere", irc.ERR_CANNOTSENDTOCHAN},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := alice.SendPrivmsg(ctx, tt.target, tt.text, SendOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ids, err := waitReceipt(t, r)
+
+			var se *SendError
+			if !errors.As(err, &se) || se.Code != tt.code {
+				t.Errorf("Wait() = %v, %v, want a SendError with code %s", ids, err, tt.code)
+			}
+		})
+	}
+}

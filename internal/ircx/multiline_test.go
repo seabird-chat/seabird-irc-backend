@@ -95,14 +95,14 @@ func TestJoinMultilineTags(t *testing.T) {
 
 	var got []*irc.Message
 	for _, line := range []string{
-		"@msgid=abc;time=2026-01-01T00:00:00Z :a!u@h BATCH +1 draft/multiline #chan",
+		"@msgid=abc;+reply=def;time=2026-01-01T00:00:00Z :a!u@h BATCH +1 draft/multiline #chan",
 		"@batch=1 :a!u@h PRIVMSG #chan one",
 		":a!u@h BATCH -1",
 	} {
 		got = append(got, b.handle(irc.MustParseMessage(line))...)
 	}
 
-	want := irc.Tags{"msgid": "abc", "time": "2026-01-01T00:00:00Z"}
+	want := irc.Tags{"msgid": "abc", "+reply": "def", "time": "2026-01-01T00:00:00Z"}
 	if len(got) != 1 || !reflect.DeepEqual(got[0].Tags, want) {
 		t.Errorf("got %v, want one message tagged %v", got, want)
 	}

@@ -30,7 +30,9 @@ var (
 )
 
 // Handler is called for each message read from the server, after the
-// client has done its own processing of it.
+// client has done its own processing of it. Messages the client consumes
+// are skipped: echoes of its own PRIVMSGs and NOTICEs when echo-message is
+// enabled, and acknowledgements of labeled sends.
 type Handler interface {
 	Handle(ctx context.Context, c *Client, m *irc.Message)
 }
@@ -68,6 +70,11 @@ type Config struct {
 	SendBurst    int
 	SendInterval time.Duration
 
+	// ResponseTimeout is how long to wait for the server's response to a
+	// tracked send, counted from when it's written. Default is 4s, which is
+	// less than seabird-core's 5s request timeout.
+	ResponseTimeout time.Duration
+
 	// TraceRead, if set, is called for each message read from the
 	// connection. On a read or parse error, m is nil and err is set.
 	TraceRead func(m *irc.Message, err error)
@@ -78,8 +85,8 @@ type Config struct {
 }
 
 // Client is a single IRC connection. It handles registration, CAP
-// negotiation, ISUPPORT, batches, multiline messages, channel tracking,
-// keepalive, and send pacing.
+// negotiation, ISUPPORT, batches, multiline messages, labeled responses,
+// channel tracking, keepalive, and send pacing.
 type Client struct {
 	conn  *Conn
 	cfg   Config
@@ -96,6 +103,8 @@ type Client struct {
 	// batches and sasl are only used from the read loop.
 	batches batcher
 	sasl    saslState
+
+	labels labelTracker
 
 	mu         sync.Mutex
 	nick       string
@@ -121,6 +130,9 @@ func NewClient(nc net.Conn, cfg Config) *Client {
 	if cfg.PingTimeout == 0 {
 		cfg.PingTimeout = 10 * time.Second
 	}
+	if cfg.ResponseTimeout == 0 {
+		cfg.ResponseTimeout = 4 * time.Second
+	}
 	if cfg.SendBurst == 0 {
 		cfg.SendBurst = 5
 	}
@@ -139,6 +151,7 @@ func NewClient(nc net.Conn, cfg Config) *Client {
 		caps:     newCapState(),
 		tracker:  newTracker(),
 		batches:  newBatcher(),
+		labels:   newLabelTracker(cfg.ResponseTimeout),
 	}
 
 	// Without multi-prefix, NAMES only shows each member's highest prefix.
@@ -147,6 +160,14 @@ func NewClient(nc net.Conn, cfg Config) *Client {
 	c.caps.want("batch", false)
 	c.caps.want(multilineCap, false)
 	c.batches.handlers[multilineCap] = joinMultiline
+
+	// These let SendPrivmsg and SendAction learn the msgid the server gave
+	// a message. Echoes of our own messages are consumed rather than
+	// delivered whenever echo-message is enabled.
+	c.caps.want(messageTagsCap, false)
+	c.caps.want(echoMessageCap, false)
+	c.caps.want(labeledResponseCap, false)
+	c.batches.handlers[labeledResponseCap] = c.labeledResponse
 
 	if cfg.SASL != nil {
 		c.sasl.client = cfg.SASL
@@ -316,6 +337,7 @@ func (c *Client) Run(ctx context.Context) error {
 		return errors.New("ircx: Run called more than once")
 	}
 	defer close(c.done)
+	defer c.labels.closeAll(ErrClosed)
 	defer c.conn.Close()
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -418,7 +440,12 @@ func (c *Client) writePaced(ctx context.Context, msgs []*irc.Message) error {
 	// Some servers don't answer PING before registration.
 	if !registered {
 		c.pacer.sent += uint64(len(msgs))
-		return c.write(msgs...)
+		err := c.write(msgs...)
+		if err == nil {
+			c.labels.written(msgs)
+		}
+
+		return err
 	}
 
 	for _, unit := range paceUnits(msgs) {
@@ -430,6 +457,7 @@ func (c *Client) writePaced(ctx context.Context, msgs []*irc.Message) error {
 			return err
 		}
 		c.pacer.sent += uint64(len(unit))
+		c.labels.written(unit)
 	}
 
 	return nil
@@ -501,7 +529,7 @@ func (c *Client) readLoop(ctx context.Context) error {
 		c.traceRead(m, nil)
 
 		for _, m := range c.batches.handle(m) {
-			if c.pacer.handlePong(m) {
+			if c.pacer.handlePong(m) || c.consumeEcho(m) {
 				continue
 			}
 

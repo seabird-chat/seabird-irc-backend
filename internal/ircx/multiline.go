@@ -91,17 +91,36 @@ func parseMultilineLimits(value string) (multilineLimits, bool) {
 // one line, is sent as a draft/multiline batch when the server supports
 // it, and as separate lines otherwise.
 func (c *Client) Privmsg(ctx context.Context, target, text string) error {
-	return c.sendText(ctx, "PRIVMSG", target, text)
+	_, err := c.sendText(ctx, "PRIVMSG", target, text, SendOptions{}, false)
+	return err
+}
+
+// SendPrivmsg is Privmsg with options. The receipt reports the msgids the
+// server gave the message.
+func (c *Client) SendPrivmsg(ctx context.Context, target, text string, opts SendOptions) (*Receipt, error) {
+	return c.sendText(ctx, "PRIVMSG", target, text, opts, true)
 }
 
 // Notice is Privmsg for NOTICE.
 func (c *Client) Notice(ctx context.Context, target, text string) error {
-	return c.sendText(ctx, "NOTICE", target, text)
+	_, err := c.sendText(ctx, "NOTICE", target, text, SendOptions{}, false)
+	return err
 }
 
 // Action sends text to target as CTCP ACTIONs. CTCP can't span a
 // multiline batch, so each line is sent as its own ACTION.
 func (c *Client) Action(ctx context.Context, target, text string) error {
+	_, err := c.sendAction(ctx, target, text, SendOptions{}, false)
+	return err
+}
+
+// SendAction is Action with options. The receipt reports the msgids the
+// server gave the message.
+func (c *Client) SendAction(ctx context.Context, target, text string, opts SendOptions) (*Receipt, error) {
+	return c.sendAction(ctx, target, text, opts, true)
+}
+
+func (c *Client) sendAction(ctx context.Context, target, text string, opts SendOptions, track bool) (*Receipt, error) {
 	// The CTCP framing takes up part of each line.
 	max := c.maxText("PRIVMSG", target) - len("\x01ACTION \x01")
 
@@ -116,10 +135,10 @@ func (c *Client) Action(ctx context.Context, target, text string) error {
 	}
 
 	if len(msgs) == 0 {
-		return errNoText
+		return nil, errNoText
 	}
 
-	return c.Send(ctx, msgs...)
+	return c.deliver(ctx, msgs, opts, track)
 }
 
 // MultilineEnabled reports whether Privmsg and Notice send multiline
@@ -138,16 +157,16 @@ func (c *Client) multilineLimits() (multilineLimits, bool) {
 	return parseMultilineLimits(caps.Available[multilineCap])
 }
 
-func (c *Client) sendText(ctx context.Context, command, target, text string) error {
+func (c *Client) sendText(ctx context.Context, command, target, text string, opts SendOptions, track bool) (*Receipt, error) {
 	max := c.maxText(command, target)
 	if max <= 0 {
-		return fmt.Errorf("%w: target %q leaves no room for text", ErrInvalidMessage, target)
+		return nil, fmt.Errorf("%w: target %q leaves no room for text", ErrInvalidMessage, target)
 	}
 
 	lines := splitLines(text)
 
 	if lim, ok := c.multilineLimits(); ok && (len(lines) > 1 || len(lines[0]) > max) {
-		return c.Send(ctx, c.multilineBatches(command, target, lines, max, lim)...)
+		return c.deliver(ctx, c.multilineBatches(command, target, lines, max, lim), opts, track)
 	}
 
 	var msgs []*irc.Message
@@ -159,10 +178,10 @@ func (c *Client) sendText(ctx context.Context, command, target, text string) err
 	}
 
 	if len(msgs) == 0 {
-		return errNoText
+		return nil, errNoText
 	}
 
-	return c.Send(ctx, msgs...)
+	return c.deliver(ctx, msgs, opts, track)
 }
 
 // multilineBatches sends lines as one or more batches within the
