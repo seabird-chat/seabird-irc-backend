@@ -65,7 +65,6 @@ func main() {
 		Name:              name,
 		Pass:              EnvDefault("IRC_PASS", ""),
 		Debug:             ircDebug,
-		NickServPass:      EnvDefault("IRC_NICKSERV_PASS", ""),
 		SASLUser:          EnvDefault("IRC_SASL_USER", nick),
 		SASLPass:          EnvDefault("IRC_SASL_PASS", ""),
 		TLSCert:           EnvDefault("IRC_TLS_CERT", ""),

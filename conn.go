@@ -29,7 +29,6 @@ type IRCConfig struct {
 	Name              string
 	Pass              string
 	Debug             bool
-	NickServPass      string
 	CommandPrefix     string
 	Channels          []string
 	NickCheckDuration time.Duration
@@ -52,7 +51,6 @@ type Backend struct {
 	id                string
 	channels          []string
 	cmdPrefix         string
-	nickservPass      string
 	targetNick        string
 	lastNickCheck     time.Time
 	nickCheckDuration time.Duration
@@ -73,7 +71,6 @@ func New(config IRCConfig) (*Backend, error) {
 		channels:          config.Channels,
 		logger:            config.Logger,
 		cmdPrefix:         config.CommandPrefix,
-		nickservPass:      config.NickServPass,
 		targetNick:        config.Nick,
 		lastNickCheck:     time.Now(),
 		nickCheckDuration: config.NickCheckDuration,
@@ -140,16 +137,6 @@ func New(config IRCConfig) (*Backend, error) {
 func (b *Backend) ircHandler(ctx context.Context, c *ircx.Client, msg *irc.Message) {
 	switch msg.Command {
 	case "001":
-		if b.nickservPass != "" {
-			_ = b.writeIRCMessage(ctx, &irc.Message{
-				Command: "PRIVMSG",
-				Params: []string{
-					"NickServ",
-					"IDENTIFY " + b.targetNick + " " + b.nickservPass,
-				},
-			}, nil)
-		}
-
 		for _, channel := range b.channels {
 			_ = b.writeIRCMessage(ctx, &irc.Message{
 				Command: "JOIN",

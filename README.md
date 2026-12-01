@@ -15,7 +15,6 @@ The backend is configured with environment variables.
 | `IRC_SASL_PASS` | | Password for SASL PLAIN. Setting it enables PLAIN |
 | `IRC_TLS_CERT` | | Client certificate file. Without `IRC_SASL_PASS`, it's used to log in with SASL EXTERNAL |
 | `IRC_TLS_KEY` | | Key file for `IRC_TLS_CERT` |
-| `IRC_NICKSERV_PASS` | | Password to IDENTIFY to NickServ with after connecting |
 | `IRC_CHANNELS` | | Comma-separated channels to join |
 | `IRC_COMMAND_PREFIX` | `!` | Prefix for bot commands |
 | `IRC_ID` | `seabird` | ID of this backend in seabird-core |
