@@ -42,7 +42,7 @@
 
           packages.default = pkgs.buildGoModule rec {
             pname = "seabird-irc-backend";
-            version = "0.4.0";
+            version = "0.4.1-dev";
 
             src = ./.;
 
