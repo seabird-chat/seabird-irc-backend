@@ -60,6 +60,9 @@ type capState struct {
 	// ended is set once negotiation is over, either by sending CAP END or
 	// by registration completing without it.
 	ended bool
+
+	// hold delays CAP END while SASL is in progress.
+	hold bool
 }
 
 func newCapState() capState {
@@ -241,7 +244,7 @@ func (s *capState) popPending() capReq {
 }
 
 func (s *capState) maybeEnd() []*irc.Message {
-	if s.ended || len(s.pending) > 0 {
+	if s.ended || s.hold || len(s.pending) > 0 {
 		return nil
 	}
 

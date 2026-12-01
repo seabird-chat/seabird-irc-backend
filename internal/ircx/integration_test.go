@@ -4,8 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +24,8 @@ import (
 	"time"
 
 	"gopkg.in/irc.v4"
+
+	"github.com/seabird-chat/seabird-irc-backend/internal/ircx/sasl"
 )
 
 // The tests in this file run against a real Ergo server. The binary comes
@@ -29,6 +39,10 @@ server:
     name: ircx.test
     listeners:
         "%s": {}
+        "%s":
+            tls:
+                cert: %s
+                key: %s
     casemapping: ascii
     enforce-utf8: true
     max-sendq: 96k
@@ -46,6 +60,13 @@ limits:
         max-lines: 100
 history:
     enabled: false
+accounts:
+    authentication-enabled: true
+    registration:
+        enabled: true
+        allow-before-connect: true
+        email-verification:
+            enabled: false
 `
 
 func ergoBinary(t *testing.T) string {
@@ -81,23 +102,37 @@ func (b *lockedBuffer) String() string {
 }
 
 // startErgo runs an Ergo server in a temporary directory until the test
-// ends, and returns its address.
+// ends, and returns its plaintext address.
 func startErgo(t *testing.T) string {
+	t.Helper()
+
+	addr, _ := startErgoTLS(t)
+	return addr
+}
+
+// startErgoTLS is startErgo, also returning the address of a TLS
+// listener with a self-signed certificate.
+func startErgoTLS(t *testing.T) (addr, tlsAddr string) {
 	t.Helper()
 
 	bin := ergoBinary(t)
 	dir := t.TempDir()
 
-	// Listening on port 0 picks a free port, which Ergo is started on.
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+	addr, tlsAddr = freeAddr(t), freeAddr(t)
+
+	_, certPEM, keyPEM := selfSignedCert(t, "ircx.test")
+	certFile := filepath.Join(dir, "server.pem")
+	keyFile := filepath.Join(dir, "server.key")
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addr := lis.Addr().String()
-	lis.Close()
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	conf := filepath.Join(dir, "ircd.yaml")
-	if err := os.WriteFile(conf, fmt.Appendf(nil, ergoConfig, addr), 0o644); err != nil {
+	config := fmt.Appendf(nil, ergoConfig, addr, tlsAddr, certFile, keyFile)
+	if err := os.WriteFile(conf, config, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -122,7 +157,7 @@ func startErgo(t *testing.T) string {
 		conn, err := net.Dial("tcp", addr)
 		if err == nil {
 			conn.Close()
-			return addr
+			return addr, tlsAddr
 		}
 
 		if time.Now().After(deadline) {
@@ -131,6 +166,57 @@ func startErgo(t *testing.T) string {
 
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// freeAddr returns a local address that was free a moment ago.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+
+	return lis.Addr().String()
+}
+
+// selfSignedCert returns a new certificate for name, along with it and
+// its key PEM-encoded.
+func selfSignedCert(t *testing.T, name string) (tls.Certificate, []byte, []byte) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: name},
+		DNSNames:     []string{name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cert, certPEM, keyPEM
 }
 
 type liveClient struct {
@@ -153,9 +239,19 @@ func connect(t *testing.T, addr, nick string, setup ...func(*Client)) *liveClien
 func startClient(t *testing.T, addr, nick string, setup ...func(*Client)) *liveClient {
 	t.Helper()
 
+	return startClientConfig(t, "irc://"+addr, Dialer{}, Config{Nick: nick}, setup...)
+}
+
+// startClientConfig dials url with d and starts a client with cfg,
+// filling in everything but its nick and SASL.
+func startClientConfig(t *testing.T, url string, d Dialer, cfg Config, setup ...func(*Client)) *liveClient {
+	t.Helper()
+
+	nick := cfg.Nick
+
 	ctx, cancel := context.WithCancel(context.Background())
 
-	nc, err := Dial(ctx, "irc://"+addr)
+	nc, err := d.Dial(ctx, url)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,29 +261,28 @@ func startClient(t *testing.T, addr, nick string, setup ...func(*Client)) *liveC
 		done: make(chan struct{}),
 	}
 
-	lc.Client = NewClient(nc, Config{
-		Nick: nick,
-		User: nick,
-		Name: "ircx test",
+	cfg.User = nick
+	cfg.Name = "ircx test"
 
-		// A short interval keeps tests fast, while the ping-based limit
-		// still runs against a real server.
-		SendInterval: time.Millisecond,
+	// A short interval keeps tests fast, while the ping-based limit still
+	// runs against a real server.
+	cfg.SendInterval = time.Millisecond
 
-		Handler: HandlerFunc(func(_ context.Context, _ *Client, m *irc.Message) {
-			lc.msgs <- m
-		}),
-
-		// Logged lines are only shown when the test fails.
-		TraceRead: func(m *irc.Message, err error) {
-			if err == nil {
-				t.Logf("%s <-- %s", nick, m)
-			}
-		},
-		TraceWrite: func(m *irc.Message, err error) {
-			t.Logf("%s --> %s", nick, m)
-		},
+	cfg.Handler = HandlerFunc(func(_ context.Context, _ *Client, m *irc.Message) {
+		lc.msgs <- m
 	})
+
+	// Logged lines are only shown when the test fails.
+	cfg.TraceRead = func(m *irc.Message, err error) {
+		if err == nil {
+			t.Logf("%s <-- %s", nick, m)
+		}
+	}
+	cfg.TraceWrite = func(m *irc.Message, err error) {
+		t.Logf("%s --> %s", nick, m)
+	}
+
+	lc.Client = NewClient(nc, cfg)
 	for _, fn := range setup {
 		fn(lc.Client)
 	}
@@ -436,5 +531,69 @@ func TestErgoMultiline(t *testing.T) {
 		if got := nextPrivmsg(t, carol); got != want {
 			t.Errorf("carol got %q, want %q", got, want)
 		}
+	}
+}
+
+func TestErgoSASL(t *testing.T) {
+	addr := startErgo(t)
+
+	// Register an account, then log in to it on a new connection.
+	alice := connect(t, addr, "alice")
+	alice.send(t, "PRIVMSG", "NickServ", "REGISTER hunter22")
+	alice.waitFor(t, func(m *irc.Message) bool {
+		return m.Command == "NOTICE" && strings.Contains(m.Trailing(), "logged in")
+	})
+
+	c := startClientConfig(t, "irc://"+addr, Dialer{}, Config{
+		Nick: "other",
+		SASL: sasl.NewPlainClient("", "alice", "hunter22"),
+	})
+	m := c.waitFor(t, isCommand(irc.RPL_LOGGEDIN))
+	if len(m.Params) < 3 || m.Params[2] != "alice" {
+		t.Errorf("logged in as %v, want alice", m.Params)
+	}
+	c.waitFor(t, isCommand(irc.RPL_WELCOME))
+
+	bad := startClientConfig(t, "irc://"+addr, Dialer{}, Config{
+		Nick: "bad",
+		SASL: sasl.NewPlainClient("", "alice", "wrong"),
+	})
+	<-bad.done
+
+	var saslErr *SASLError
+	if !errors.As(bad.err, &saslErr) || saslErr.Code != irc.ERR_SASLFAIL {
+		t.Errorf("Run() = %v, want a 904 SASLError", bad.err)
+	}
+}
+
+func TestErgoSASLExternal(t *testing.T) {
+	addr, tlsAddr := startErgoTLS(t)
+
+	// Ergo's certificate is self-signed, so only the client's is checked.
+	cert, _, _ := selfSignedCert(t, "alice")
+	d := Dialer{TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+	url := "ircs+unsafe://" + tlsAddr
+
+	// Registering while presenting a certificate adds it to the account.
+	alice := startClientConfig(t, url, d, Config{Nick: "alice"})
+	alice.waitFor(t, isCommand(irc.RPL_WELCOME))
+	alice.send(t, "PRIVMSG", "NickServ", "REGISTER hunter22")
+	alice.waitFor(t, func(m *irc.Message) bool {
+		return m.Command == "NOTICE" && strings.Contains(m.Trailing(), "logged in")
+	})
+
+	c := startClientConfig(t, url, d, Config{Nick: "other", SASL: sasl.NewExternalClient("")})
+	m := c.waitFor(t, isCommand(irc.RPL_LOGGEDIN))
+	if len(m.Params) < 3 || m.Params[2] != "alice" {
+		t.Errorf("logged in as %v, want alice", m.Params)
+	}
+
+	// Without the certificate, EXTERNAL has nothing to go on.
+	bad := startClientConfig(t, "irc://"+addr, Dialer{}, Config{Nick: "bad", SASL: sasl.NewExternalClient("")})
+	<-bad.done
+
+	var saslErr *SASLError
+	if !errors.As(bad.err, &saslErr) {
+		t.Errorf("Run() = %v, want a SASLError", bad.err)
 	}
 }

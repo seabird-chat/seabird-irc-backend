@@ -15,6 +15,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	"gopkg.in/irc.v4"
+
+	"github.com/seabird-chat/seabird-irc-backend/internal/ircx/sasl"
 )
 
 const sendQueueLen = 64
@@ -46,6 +48,10 @@ type Config struct {
 	Pass string
 
 	Handler Handler
+
+	// SASL, if set, authenticates during registration. The sasl cap is
+	// required, and Run returns a *SASLError if authentication fails.
+	SASL sasl.Client
 
 	// PingFrequency is how often to ping the server once registered, and
 	// PingTimeout is how long to wait for any reply after each ping.
@@ -87,8 +93,9 @@ type Client struct {
 	lastRead  atomic.Int64
 	batchRefs atomic.Uint64
 
-	// batches is only used from the read loop.
+	// batches and sasl are only used from the read loop.
 	batches batcher
+	sasl    saslState
 
 	mu         sync.Mutex
 	nick       string
@@ -140,6 +147,12 @@ func NewClient(nc net.Conn, cfg Config) *Client {
 	c.caps.want("batch", false)
 	c.caps.want(multilineCap, false)
 	c.batches.handlers[multilineCap] = joinMultiline
+
+	if cfg.SASL != nil {
+		c.sasl.client = cfg.SASL
+		c.caps.want("sasl", true)
+		c.caps.hold = true
+	}
 
 	return c
 }
@@ -520,6 +533,28 @@ func (c *Client) handle(ctx context.Context, m *irc.Message) error {
 		out, err := c.caps.handle(m)
 		c.mu.Unlock()
 
+		if err != nil {
+			return c.abort(err)
+		}
+
+		auth, err := c.startSASL()
+		if err != nil {
+			return c.abort(err)
+		}
+
+		return c.Send(ctx, append(out, auth...)...)
+
+	case "AUTHENTICATE":
+		out, err := c.handleAuthenticate(m)
+		if err != nil {
+			return c.abort(err)
+		}
+
+		return c.Send(ctx, out...)
+
+	case irc.RPL_SASLSUCCESS, irc.ERR_SASLALREADY, irc.ERR_NICKLOCKED,
+		irc.ERR_SASLFAIL, irc.ERR_SASLTOOLONG, irc.ERR_SASLABORTED:
+		out, err := c.handleSASLResult(m)
 		if err != nil {
 			return c.abort(err)
 		}
